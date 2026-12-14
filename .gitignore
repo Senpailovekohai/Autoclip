@@ -1,0 +1,17 @@
+# secrets - never push these
+telegram.txt
+.env 
+
+# generated clips, downloads and caches
+clips/
+*.mp4
+*.mkv
+*.webm
+*.m4a
+*.part
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
