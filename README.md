@@ -77,6 +77,23 @@ Presets live at the top of `bot.py`; add your own there. The bot only answers th
 
 It runs on a Raspberry Pi 5 too, but Whisper and the LLM are much slower there, so a PC with an NVIDIA GPU is better for long streams.
 
+## Instagram auto-post (optional)
+
+With `instagram.txt` set up, every clip in Telegram gets a **📤 Post to Instagram** button. Watch the clip, tap the button, and the bot publishes it as a Reel with the suggested caption (hook + your `--tags`). Nothing is posted without a tap.
+
+It uses Meta's official Content Publishing API (Instagram API with Facebook Login), which uploads the file straight from your computer.
+
+One-time setup:
+1. Make your Instagram account a **professional** account (Creator or Business) and link it to a **Facebook Page** (Page settings > Linked accounts > Instagram).
+2. At https://developers.facebook.com create an app (type **Business**) and add the **Instagram** product with **API setup with Facebook Login**. The app can stay in Development mode for your own account.
+3. Open the **Graph API Explorer**, pick your app, choose **User Token**, and add these permissions: `instagram_basic`, `instagram_content_publish`, `pages_show_list`, `pages_read_engagement`, `business_management`. Click **Generate Access Token** and approve.
+4. In the **Access Token Debugger**, click **Extend Access Token** to get a long-lived user token, and paste it back into the Explorer.
+5. In the Explorer, run `GET me/accounts?fields=name,access_token,instagram_business_account`. For your Page, copy `instagram_business_account.id` and `access_token` (a Page token made from a long-lived user token does not expire).
+6. Create `instagram.txt` next to `autoclip.py`: line 1 = the Instagram account ID, line 2 = the Page access token.
+7. Check it: `py -3 instagram.py --check`
+
+Notes: Meta limits API publishing to a set number of posts per account per 24 hours (`--check` shows usage). The API can't attach songs from Instagram's music library, so campaigns that need a specific Instagram sound must still be posted from the app. Never commit `instagram.txt`.
+
 ## Before posting
 
 Watch every clip. Check the campaign rules (required hashtags, no logos, no negative framing), and fix the hook text if the AI got it wrong.

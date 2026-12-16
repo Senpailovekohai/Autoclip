@@ -21,9 +21,11 @@ import sys
 import time
 from pathlib import Path
 
+import json
+
 import requests
 
-from autoclip import telegram_config
+from autoclip import OUT_ROOT, telegram_config
 
 HERE = Path(__file__).resolve().parent
 AUTOCLIP = HERE / "autoclip.py"
@@ -70,6 +72,32 @@ def say(token, chat, text):
         api(token, "sendMessage", chat_id=chat, text=text[:4000])
     except Exception as e:
         print(f"[bot] could not send message: {e}", flush=True)
+
+
+def handle_instagram(token, chat, cq):
+    """'Post to Instagram' button pressed under a clip."""
+    api(token, "answerCallbackQuery", callback_query_id=cq["id"], text="Posting to Instagram...")
+    try:
+        _, vid, idx = cq["data"].split("|")
+        meta_file = HERE / OUT_ROOT / vid / "clips.json"
+        clips = json.loads(meta_file.read_text(encoding="utf-8"))
+        clip = clips[int(idx) - 1]
+        if clip.get("posted"):
+            say(token, chat, f"Already posted: {clip['posted']}")
+            return
+        from instagram import publish_reel
+
+        say(token, chat, f"Uploading clip {idx} to Instagram...")
+        link = publish_reel(clip["file"], clip.get("post_caption") or clip["hook"])
+        clip["posted"] = link
+        meta_file.write_text(json.dumps(clips, indent=2), encoding="utf-8")
+        msg = cq.get("message") or {}
+        if msg.get("message_id"):  # swap the button for a "posted" note so it can't be pressed twice
+            api(token, "editMessageReplyMarkup", chat_id=chat, message_id=msg["message_id"],
+                reply_markup=json.dumps({"inline_keyboard": [[{"text": "✅ Posted", "url": link}]]}))
+        say(token, chat, f"✅ Posted to Instagram: {link}")
+    except Exception as e:
+        say(token, chat, f"Instagram post failed: {hide_token(e, token)[:500]}")
 
 
 def help_text():
@@ -138,6 +166,11 @@ def main():
 
         for u in updates:
             offset = u["update_id"] + 1
+            cq = u.get("callback_query")
+            if cq:
+                if str(cq.get("from", {}).get("id")) == str(chat) and cq.get("data", "").startswith("ig|"):
+                    handle_instagram(token, chat, cq)
+                continue
             msg = u.get("message") or {}
             if str(msg.get("chat", {}).get("id")) != str(chat):
                 continue  # not you: ignore

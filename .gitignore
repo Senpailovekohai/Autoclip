@@ -1,6 +1,8 @@
-# secrets - never push these
+@ " 
+# secrets- never push these
 telegram.txt
-.env 
+instagram.txt
+.env
 
 # generated clips, downloads and caches
 clips/
@@ -13,5 +15,5 @@ clips/
 # python
 __pycache__/
 *.pyc
-.venv/
-venv/
+"@ | Set-Content .gitignore -Encoding utf8
+

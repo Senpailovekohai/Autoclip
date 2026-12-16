@@ -464,7 +464,7 @@ def telegram_config():
     return _clean(os.environ.get("TELEGRAM_BOT_TOKEN")), _clean(os.environ.get("TELEGRAM_CHAT_ID"))
 
 
-def send_telegram(path, caption):
+def send_telegram(path, caption, buttons=None):
     token, chat = telegram_config()
     if not token or not chat:
         log("  Telegram token / chat id not set (telegram.txt), so the clip stays on disk only")
@@ -475,7 +475,8 @@ def send_telegram(path, caption):
     with open(path, "rb") as f:
         r = requests.post(
             f"https://api.telegram.org/bot{token}/sendVideo",
-            data={"chat_id": chat, "caption": caption[:1024], "supports_streaming": "true"},
+            data={"chat_id": chat, "caption": caption[:1024], "supports_streaming": "true",
+                  **({"reply_markup": json.dumps({"inline_keyboard": buttons})} if buttons else {})},
             files={"video": f},
             timeout=600,
         )
@@ -564,7 +565,7 @@ def main():
                 log(f"  streaming the section failed ({type(e).__name__}); downloading just this section instead...")
                 section = download_section(a.url, workdir, name, st, p["end"])
                 render(["-t", f"{dur:.2f}", "-i", str(section.resolve())], 1, f"{name}.ass", out, a.layout, workdir)
-        p["file"] = str(out)
+        p["file"] = str(out.resolve())
 
         mm, ss = divmod(int(p["start"]), 60)
         caption = (
@@ -573,7 +574,15 @@ def main():
             + f"\n\nSource: {info.get('title')} @ {mm}:{ss:02d}\n{info.get('webpage_url')}&t={int(p['start'])}"
             + f"\nAI score {p['llm_score']} | replay heat {p['heat']}"
         )
-        send_telegram(out, caption)
+        p["post_caption"] = f"{p['hook']} {a.tags}".strip()
+        buttons = None
+        try:
+            from instagram import ig_enabled
+            if ig_enabled():
+                buttons = [[{"text": "📤 Post to Instagram", "callback_data": f"ig|{info['id']}|{i}"}]]
+        except ImportError:
+            pass
+        send_telegram(out, caption, buttons)
 
     (workdir / "clips.json").write_text(json.dumps(picks, indent=2), encoding="utf-8")
     log(f"Done. {len(picks)} clips in {workdir.resolve()}")
