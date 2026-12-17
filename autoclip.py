@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import requests
@@ -44,7 +45,10 @@ def log(msg):
 
 # ---------------------------------------------------------------- 1. download
 VIDEO_FORMAT = "bv*[height<=2160]+ba/b[height<=2160]/b"  # up to 4K: cropping to vertical needs the extra pixels
-YDL_BASE = {"quiet": True, "no_warnings": True, "retries": 10, "fragment_retries": 10}
+YDL_BASE = {"quiet": True, "no_warnings": True, "retries": 10, "fragment_retries": 10, "sleep_interval_requests": 1}
+_COOKIES = Path(__file__).with_name("yt_cookies.txt")
+if _COOKIES.exists():  # optional: YouTube cookies (Netscape format) if YouTube keeps answering 403
+    YDL_BASE["cookiefile"] = str(_COOKIES)
 
 
 def get_info(url):
@@ -90,18 +94,64 @@ def get_audio(url, info, workdir, redownload=False):
     return _done_files(workdir, "audio")[0], None
 
 
-def stream_inputs(url, st, dur):
-    """ffmpeg input args that read just [st, st+dur] straight from YouTube (fresh URLs every call)."""
+_STREAM_INFO = {}  # url -> (time, info): ask YouTube for stream URLs once per run, not once per clip
+
+
+def stream_inputs(url, st, dur, fresh=False):
+    """ffmpeg input args that read just [st, st+dur] straight from YouTube."""
     import yt_dlp
 
-    with yt_dlp.YoutubeDL({**YDL_BASE, "format": VIDEO_FORMAT}) as ydl:
-        info = ydl.extract_info(url, download=False)
+    cached = _STREAM_INFO.get(url)
+    if fresh or not cached or time.time() - cached[0] > 1800:
+        with yt_dlp.YoutubeDL({**YDL_BASE, "format": VIDEO_FORMAT}) as ydl:
+            _STREAM_INFO[url] = (time.time(), ydl.extract_info(url, download=False))
+    info = _STREAM_INFO[url][1]
     fmts = info.get("requested_formats") or [info]
     args = []
     for f in fmts:
         hdr = "".join(f"{k}: {v}\r\n" for k, v in (f.get("http_headers") or {}).items())
         args += ["-ss", f"{st:.2f}", "-t", f"{dur:.2f}"] + (["-headers", hdr] if hdr else []) + ["-i", f["url"]]
     return args, len(fmts)
+
+
+def render_clip(a, workdir, name, out, st, dur, en, full_video, sections_broken):
+    """Render one clip, trying the cheapest source first. Returns the updated (full_video, sections_broken)."""
+    if not full_video and not sections_broken:
+        for attempt in (1, 2):
+            try:
+                inputs, n = stream_inputs(a.url, st, dur, fresh=attempt == 2)
+                render(inputs, n, f"{name}.ass", out, a.layout, workdir)
+                return full_video, sections_broken
+            except Exception as e:
+                if attempt == 1:  # stream URLs can expire or get refused; wait, get fresh ones, try once more
+                    log(f"  streaming the section failed ({type(e).__name__}); retrying in 20 s with fresh links...")
+                    time.sleep(20)
+        log("  still failing; downloading just this section instead...")
+        try:
+            section = download_section(a.url, workdir, name, st, en)
+            render(["-t", f"{dur:.2f}", "-i", str(section.resolve())], 1, f"{name}.ass", out, a.layout, workdir)
+            return full_video, sections_broken
+        except Exception as e:
+            log(f"  section download failed too ({type(e).__name__}); switching to a full download")
+            sections_broken = True
+    full_video = full_video or download_full(a.url, workdir)
+    render(["-ss", f"{st:.2f}", "-t", f"{dur:.2f}", "-i", str(full_video.resolve())], 1, f"{name}.ass", out, a.layout, workdir)
+    return full_video, sections_broken
+
+
+def download_full(url, workdir):
+    """Last resort: download the whole video once (max 1080p) and cut every clip from it locally."""
+    import yt_dlp
+
+    existing = _done_files(workdir, "source")
+    if existing:
+        return existing[0]
+    log("  downloading the whole video once (max 1080p) to cut the clips locally...")
+    opts = {**YDL_BASE, "format": "bv*[height<=1080]+ba/b[height<=1080]/b",
+            "outtmpl": str(workdir / "source.%(ext)s"), "merge_output_format": "mkv"}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        ydl.download([url])
+    return _done_files(workdir, "source")[0]
 
 
 def download_section(url, workdir, name, st, en):
@@ -252,19 +302,46 @@ About the video: {context}
 Exact words spoken in the clip:
 \"\"\"{text}\"\"\"
 
-Rules: max 9 words, English, no hashtags, no swearing, no emojis.
+Hook rules: max 9 words, English, no hashtags, no swearing, no emojis.
 Describe what THIS clip is actually about (its topic, story or lesson) and make people curious to watch.
-Name people instead of "he"/"this". Only promise what the clip delivers.
-Reply with JSON only: {{"hook": "<hook>"}}"""
+Only promise what the clip delivers. Base the hook only on the clip's words and the facts given above
+(title, channel, user notes); never assume a topic, job or field that isn't there.
+Only use a person's name if it appears in the video title, the channel name, the user notes or the clip's words;
+if you are not sure who is speaking, don't name anyone. Never invent a name.
+
+Also give 3 to 5 hashtags that fit this clip's topic (lowercase, no spaces, no '#' sign, no generic ones like fyp or viral).
+
+Reply with JSON only: {{"hook": "<hook>", "hashtags": ["tag1", "tag2", "tag3"]}}"""
 
 
 def write_hook(words, st, en, context, fallback):
+    """(hook, [hashtags]) written from the clip's exact words."""
     text = " ".join(w["word"] for w in words if st - 0.05 <= w["start"] and w["end"] <= en + 0.05)
     try:
-        hook = str(ask_llm(HOOK_PROMPT.format(context=context, text=text[:4000])).get("hook", "")).strip()
-        return censor(hook[:80]) if hook else fallback
+        ans = ask_llm(HOOK_PROMPT.format(context=context, text=text[:4000]))
+        hook = str(ans.get("hook", "")).strip()
+        tags = [re.sub(r"[^a-z0-9_]", "", str(t).lower()) for t in (ans.get("hashtags") or [])][:5]
+        generic = {"fyp", "foryou", "foryoupage", "viral", "trending", "explore", "reels", "explorepage", "shorts"}
+        return (censor(hook[:80]) if hook else fallback), [censor(t) for t in tags if 2 < len(t) < 30 and t not in generic]
     except Exception:
-        return fallback
+        return fallback, []
+
+
+def channel_tag(name):
+    """'TJR Trades' -> 'tjrtrades' for a credit hashtag."""
+    return re.sub(r"[^a-z0-9_]", "", (name or "").lower())[:30]
+
+
+def build_caption(hook, channel, preset_tags, ai_tags):
+    """Hook, credit to the channel, then hashtags (campaign tags first, no duplicates, max 8)."""
+    tags, seen = [], set()
+    for t in preset_tags.split() + [f"#{t}" for t in ai_tags] + ([f"#{channel_tag(channel)}"] if channel_tag(channel) else []):
+        t = "#" + t.lstrip("#")
+        if len(t) > 1 and t.lower() not in seen:
+            seen.add(t.lower())
+            tags.append(t)
+    credit = f"\n\n🎥 {channel}" if channel else ""
+    return f"{hook}{credit}\n\n{' '.join(tags[:8])}".strip()
 
 
 def snap_to_sentences(start, end, words, segs, min_len, max_len):
@@ -464,23 +541,33 @@ def telegram_config():
     return _clean(os.environ.get("TELEGRAM_BOT_TOKEN")), _clean(os.environ.get("TELEGRAM_CHAT_ID"))
 
 
-def send_telegram(path, caption, buttons=None):
+def send_telegram(path, caption, buttons=None, chat_override=None):
     token, chat = telegram_config()
+    chat = chat_override or chat
     if not token or not chat:
         log("  Telegram token / chat id not set (telegram.txt), so the clip stays on disk only")
         return
     if path.stat().st_size > 49 * 1024 * 1024:
         log("  clip is over Telegram's 50 MB bot limit, so it stays on disk only")
         return
-    with open(path, "rb") as f:
-        r = requests.post(
-            f"https://api.telegram.org/bot{token}/sendVideo",
-            data={"chat_id": chat, "caption": caption[:1024], "supports_streaming": "true",
-                  **({"reply_markup": json.dumps({"inline_keyboard": buttons})} if buttons else {})},
-            files={"video": f},
-            timeout=600,
-        )
-    log("  sent to Telegram" if r.ok else f"  Telegram error: {r.text[:200]}")
+    for attempt in range(1, 4):
+        try:
+            with open(path, "rb") as f:
+                r = requests.post(
+                    f"https://api.telegram.org/bot{token}/sendVideo",
+                    data={"chat_id": chat, "caption": caption[:1024], "supports_streaming": "true",
+                          **({"reply_markup": json.dumps({"inline_keyboard": buttons})} if buttons else {})},
+                    files={"video": f},
+                    timeout=600,
+                )
+            if r.ok:
+                log("  sent to Telegram")
+                return
+            log(f"  Telegram error: {r.text[:200]}")
+        except requests.RequestException as e:  # dropped connection etc.: the clip is still saved on disk
+            log(f"  sending to Telegram failed ({type(e).__name__}), attempt {attempt}/3")
+        time.sleep(5 * attempt)
+    log(f"  gave up sending to Telegram; the clip is saved at {path}")
 
 
 def get_chat_id():
@@ -521,6 +608,9 @@ def main():
     ap.add_argument("--tags", default="", help='hashtags for the suggested caption, e.g. "#TJR #trading"')
     ap.add_argument("--chunk", type=float, default=360, help="seconds of transcript the AI reads at once")
     ap.add_argument("--redownload", action="store_true", help="download the video again (e.g. to get a higher-quality copy)")
+    ap.add_argument("--note", default="", help="extra info about the video for the AI (who is speaking, topic...)")
+    ap.add_argument("--extra-tags", default="", help="extra hashtags added after the preset's tags")
+    ap.add_argument("--chat", default=None, help="Telegram chat id to send the clips to (default: line 2 of telegram.txt)")
     ap.add_argument("--get-chat-id", action="store_true", help="print your Telegram chat id and exit")
     a = ap.parse_args()
 
@@ -541,51 +631,62 @@ def main():
     if not segs:
         sys.exit("No speech found in this video.")
 
-    picks = pick_highlights(segs, words, info, a.clips, a.min_len, a.max_len, a.context, a.chunk)
+    channel = info.get("channel") or info.get("uploader") or ""
+    context = f"{a.context}. Video title: {info.get('title', '')}. Channel: {channel}."
+    if a.note.strip():
+        context += f" Notes from the user about this video: {a.note.strip()[:500]}"
+    a.tags = f"{a.tags} {' '.join('#' + t.lstrip('#') for t in a.extra_tags.split() if t.strip('#'))}".strip()
+    picks = pick_highlights(segs, words, info, a.clips, a.min_len, a.max_len, context, a.chunk)
     if not picks:
         sys.exit("The AI found no good moments. Try another video or a different --context.")
 
     log("Writing hooks from each clip's exact words...")
     for p in picks:
-        p["hook"] = write_hook(words, p["start"], p["end"], a.context, p["hook"])
+        p["hook"], p["ai_tags"] = write_hook(words, p["start"], p["end"], context, p["hook"])
 
+    sections_broken = youtube_blocked = False
     for i, p in enumerate(picks, 1):
         name = f"clip_{i:02d}"
         log(f"Rendering {name}: {p['start']:.0f}-{p['end']:.0f}s  \"{p['hook']}\"")
         write_ass(workdir / f"{name}.ass", words, p["start"], p["end"], p["hook"], a.layout)
         out = workdir / f"{name}.mp4"
         st, dur = p["start"], p["end"] - p["start"]
-        if full_video:
-            render(["-ss", f"{st:.2f}", "-t", f"{dur:.2f}", "-i", str(full_video.resolve())], 1, f"{name}.ass", out, a.layout, workdir)
-        else:
-            try:
-                inputs, n = stream_inputs(a.url, st, dur)
-                render(inputs, n, f"{name}.ass", out, a.layout, workdir)
-            except Exception as e:
-                log(f"  streaming the section failed ({type(e).__name__}); downloading just this section instead...")
-                section = download_section(a.url, workdir, name, st, p["end"])
-                render(["-t", f"{dur:.2f}", "-i", str(section.resolve())], 1, f"{name}.ass", out, a.layout, workdir)
+        if youtube_blocked:  # every download route already failed: don't hammer YouTube for the rest
+            log(f"  skipped {name}: YouTube is refusing downloads right now")
+            p["skipped"] = True
+            continue
+        try:
+            full_video, sections_broken = render_clip(a, workdir, name, out, st, dur, p["end"], full_video, sections_broken)
+        except Exception as e:  # keep the clips that worked; skip the rest
+            log(f"  skipped {name}: {type(e).__name__}: {str(e)[:200]}")
+            p["skipped"] = True
+            youtube_blocked = True
+            continue
         p["file"] = str(out.resolve())
 
         mm, ss = divmod(int(p["start"]), 60)
+        p["post_caption"] = build_caption(p["hook"], channel, a.tags, p.get("ai_tags", []))
         caption = (
-            f"{p['hook']}\n\n"
-            f"Suggested caption:\n{p['hook']} {a.tags}".rstrip()
+            f"Suggested caption:\n{p['post_caption']}"
             + f"\n\nSource: {info.get('title')} @ {mm}:{ss:02d}\n{info.get('webpage_url')}&t={int(p['start'])}"
             + f"\nAI score {p['llm_score']} | replay heat {p['heat']}"
         )
-        p["post_caption"] = f"{p['hook']} {a.tags}".strip()
         buttons = None
         try:
             from instagram import ig_enabled
-            if ig_enabled():
+            if ig_enabled(a.chat):
                 buttons = [[{"text": "📤 Post to Instagram", "callback_data": f"ig|{info['id']}|{i}"}]]
         except ImportError:
             pass
-        send_telegram(out, caption, buttons)
+        send_telegram(out, caption, buttons, a.chat)
 
     (workdir / "clips.json").write_text(json.dumps(picks, indent=2), encoding="utf-8")
-    log(f"Done. {len(picks)} clips in {workdir.resolve()}")
+    made = sum(1 for p in picks if not p.get("skipped"))
+    if not made:
+        sys.exit("No clips could be made: YouTube refused the video downloads (HTTP 403). "
+                 "Wait 30-60 minutes, update yt-dlp, and try again.")
+    skipped = len(picks) - made
+    log(f"Done. {made} clips in {workdir.resolve()}" + (f" ({skipped} skipped, see above)" if skipped else ""))
 
 
 if __name__ == "__main__":

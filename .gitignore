@@ -1,7 +1,9 @@
-@ " 
-# secrets- never push these
+# secrets - never push these
 telegram.txt
 instagram.txt
+users.json
+web_password.txt
+yt_cookies.txt
 .env
 
 # generated clips, downloads and caches
@@ -15,5 +17,7 @@ clips/
 # python
 __pycache__/
 *.pyc
-"@ | Set-Content .gitignore -Encoding utf8
-
+.venv/
+venv/
+custom_presets.json
+history.json

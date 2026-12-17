@@ -1,0 +1,9 @@
+{
+  "users": {
+    "123456789": {
+      "name": "friend name",
+      "instagram_id": "17841400000000000",
+      "instagram_token": "EAA... (their Page access token)"
+    }
+  }
+}

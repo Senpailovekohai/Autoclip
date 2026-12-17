@@ -62,9 +62,25 @@ Clips and `clips.json` land in `clips/<video_id>/`. Re-running the same URL reus
 
 Environment: `OLLAMA_MODEL` (default `llama3.1:8b`), `OLLAMA_URL`, `AUTOCLIP_OUT` (default `clips`).
 
+## The app (dashboard + bot)
+
+Double-click `run_app.bat` (or run `py -3 app.py`). It starts the Telegram bot and opens a dashboard at http://localhost:8000 where you can paste a link, pick a preset, watch progress, preview clips, edit the caption, post to Instagram, and delete old videos to free space. Telegram and the dashboard share one job queue, so only one video is processed at a time.
+
+**Your own presets:** type notes about the kind of video ("IShowSpeed streams, funny reactions") and hashtags, then click **Save as preset**. It shows up in the dropdown (marked ★) and in Telegram (`https://youtu.be/XXXX speed`). In Telegram you can also save one with `/save speed IShowSpeed streams, funny reactions #ishowspeed`. What you type is remembered and suggested next time (recent notes as autocomplete, recent hashtags as one-click chips). Saved in `custom_presets.json` and `history.json`.
+
+To open the dashboard from your phone on the same Wi-Fi: put a password in `web_password.txt` and run `py -3 app.py --lan`. The address to open is printed in the window.
+
+### Friends
+
+1. Your friend sends `/id` to the bot and gives you the number it replies with.
+2. Copy `users.example.json` to `users.json` and add them under that number.
+3. For Instagram posting, add them as a **Tester** in your Meta app (App roles), let them accept, connect their Instagram to a Facebook Page, and put their Instagram account ID and Page token in `users.json` (same steps as yours). Without that, they still get clips in Telegram and post them by hand.
+
+Their clips come back to their own Telegram chat, and their "Post to Instagram" button posts to their own account. `py -3 instagram.py --check` checks every account.
+
 ## Telegram bot (send links from your phone)
 
-Start the bot on the computer that will make the clips (double-click `run_bot.bat` on Windows, or `python3 bot.py` on Linux / Raspberry Pi) and leave it running. Then message your bot:
+The bot starts with the app (or alone with `py -3 bot.py`, or `python3 bot.py` on Linux / Raspberry Pi). Leave it running. Then message your bot:
 
 ```
 https://youtu.be/VIDEO_ID            -> 3 clips with default settings
@@ -73,7 +89,7 @@ https://youtu.be/VIDEO_ID deal 5     -> "deal" preset, 5 clips
 /help                                -> list presets
 ```
 
-Presets live at the top of `bot.py`; add your own there. The bot only answers the chat id in `telegram.txt`.
+Built-in presets live in `presets.py`; your own are saved from the dashboard or with `/save`. The bot only answers the owner (`telegram.txt`) and people in `users.json`; anyone can send `/id`.
 
 It runs on a Raspberry Pi 5 too, but Whisper and the LLM are much slower there, so a PC with an NVIDIA GPU is better for long streams.
 

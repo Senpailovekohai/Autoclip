@@ -12,6 +12,7 @@ Test from a terminal:
     py -3 instagram.py --check
     py -3 instagram.py path\\to\\clip.mp4 "caption #tags"
 """
+import json
 import sys
 import time
 from pathlib import Path
@@ -22,6 +23,8 @@ API_VERSION = "v25.0"
 GRAPH = f"https://graph.facebook.com/{API_VERSION}"
 RUPLOAD = f"https://rupload.facebook.com/ig-api-upload/{API_VERSION}"
 CONFIG_FILE = Path(__file__).with_name("instagram.txt")
+USERS_FILE = Path(__file__).with_name("users.json")
+TELEGRAM_FILE = Path(__file__).with_name("telegram.txt")
 
 
 def _clean(v):
@@ -36,8 +39,34 @@ def ig_config():
     return (lines[0] if lines else ""), (lines[1] if len(lines) > 1 else "")
 
 
-def ig_enabled():
-    ig_id, tok = ig_config()
+def load_users():
+    """Friends who may use the bot: {"<telegram chat id>": {"name", "instagram_id", "instagram_token"}}."""
+    if not USERS_FILE.exists():
+        return {}
+    return json.loads(USERS_FILE.read_text(encoding="utf-8-sig")).get("users", {})
+
+
+def owner_chat():
+    if not TELEGRAM_FILE.exists():
+        return ""
+    lines = [_clean(l) for l in TELEGRAM_FILE.read_text(encoding="utf-8-sig").splitlines() if _clean(l)]
+    return lines[1] if len(lines) > 1 else ""
+
+
+def creds_for(chat_id=None):
+    """(ig_id, token) for a Telegram chat. A user in users.json uses their own account;
+    the owner (or no chat at all) uses instagram.txt."""
+    if chat_id is not None and str(chat_id) != str(owner_chat()):
+        u = load_users().get(str(chat_id)) or {}
+        return _clean(u.get("instagram_id")), _clean(u.get("instagram_token"))
+    owner = load_users().get(str(owner_chat())) or {}
+    if owner.get("instagram_id") and owner.get("instagram_token"):
+        return _clean(owner["instagram_id"]), _clean(owner["instagram_token"])
+    return ig_config()
+
+
+def ig_enabled(chat_id=None):
+    ig_id, tok = creds_for(chat_id)
     return bool(ig_id and tok)
 
 
@@ -56,8 +85,8 @@ def _check(r, tok, what):
     return data
 
 
-def check_account():
-    ig_id, tok = ig_config()
+def check_account(creds=None):
+    ig_id, tok = creds or ig_config()
     if not (ig_id and tok):
         raise RuntimeError(f"{CONFIG_FILE.name} is missing or incomplete (line 1 = IG account ID, line 2 = token)")
     r = requests.get(f"{GRAPH}/{ig_id}", params={"fields": "username", "access_token": tok}, timeout=30)
@@ -70,11 +99,12 @@ def check_account():
     return user.get("username", "?"), used, total
 
 
-def publish_reel(path, caption, share_to_feed=True, log=print):
-    """Upload a local video as a Reel and publish it. Returns the post's permalink."""
-    ig_id, tok = ig_config()
+def publish_reel(path, caption, share_to_feed=True, log=print, creds=None):
+    """Upload a local video as a Reel and publish it. Returns the post's permalink.
+    creds = (ig_id, token); default is the owner's account from instagram.txt."""
+    ig_id, tok = creds or ig_config()
     if not (ig_id and tok):
-        raise RuntimeError(f"Instagram isn't set up ({CONFIG_FILE.name} missing)")
+        raise RuntimeError("Instagram isn't set up for this account (instagram.txt or users.json)")
     path = Path(path)
     data = path.read_bytes()
 
@@ -121,6 +151,12 @@ if __name__ == "__main__":
     if len(sys.argv) >= 2 and sys.argv[1] == "--check":
         name, used, total = check_account()
         print(f"OK: @{name}, API posts used in the last 24h: {used}/{total}")
+        for chat, u in load_users().items():
+            try:
+                name, used, total = check_account(creds_for(chat))
+                print(f"OK: {u.get('name', chat)} -> @{name} ({used}/{total})")
+            except Exception as e:
+                print(f"--: {u.get('name', chat)}: {e}")
     elif len(sys.argv) >= 3:
         print(publish_reel(sys.argv[1], sys.argv[2]))
     else:
